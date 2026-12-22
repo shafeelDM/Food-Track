@@ -29,7 +29,8 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET' || new URL(request.url).origin !== location.origin) return;
 
-  const fresh = fetch(request).then(async (response) => {
+  // 'no-cache' asks the host whether a file changed, so updates show up straight away.
+  const fresh = fetch(request, { cache: 'no-cache' }).then(async (response) => {
     if (response.ok) await (await caches.open(CACHE)).put(request, response.clone());
     return response;
   });
