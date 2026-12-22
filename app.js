@@ -243,7 +243,15 @@
     }
     const el = $('#saved');
     if (el) el.textContent = savedOk ? 'Saved' : 'Not saved';
+    clearTimeout(autoTimer);
+    autoTimer = setTimeout(backUp, 1500); // after the last tap, not on every one
   }
+
+  let autoTimer = 0;
+  const backUp = (options) => {
+    clearTimeout(autoTimer);
+    return auto?.run(state, today(), options);
+  };
 
   function showBanner(text) {
     const el = $('#banner');
@@ -256,6 +264,10 @@
   let picked = null; // a past day being filled in; null means today
   let shownToday = today();
   let historyShown = HISTORY_PAGE;
+
+  // Missing only if an old saved page loads with this newer file; everything else still works.
+  const auto = typeof FolderBackup === 'undefined' ? null : FolderBackup;
+  const autoStatus = () => auto?.status() ?? { on: false, problem: null };
 
   const viewing = () => picked ?? today();
   const rated = (d) => !!d && [...Object.keys(LEVERS), 'bristol'].some((k) => d[k] !== undefined);
@@ -363,8 +375,30 @@
     }`;
   }
 
+  // Shown at the top of Today, so a stopped backup can't go unnoticed.
+  function autoNotice() {
+    const s = autoStatus();
+    const say = {
+      permission: ['Automatic backup needs your permission to carry on.', [['auto-allow', 'Allow']]],
+      missing: [
+        `The backup folder “${esc(s.folder)}” can’t be found, so backups have stopped.`,
+        [['auto-retry', 'Try again'], ['auto-pick', 'Choose a folder']],
+      ],
+      failed: ['The last automatic backup didn’t work.', [['auto-retry', 'Try again'], ['auto-pick', 'Choose a folder']]],
+      shrunk: [
+        `This browser has ${plural(Object.keys(state.days).length, 'day')}, but your last backup had ${s.count}. Backups are paused so nothing good gets replaced.`,
+        [['auto-fill', 'Get missing days back'], ['auto-force', 'Keep what’s here']],
+      ],
+    }[s.problem];
+    if (!s.on || !say) return '';
+    return `<div class="notice"><p>${say[0]}</p>${say[1]
+      .map(([act, label]) => `<button type="button" class="btn" data-act="${act}">${label}</button>`)
+      .join('')}</div>`;
+  }
+
   function backupReminder() {
-    if (Object.keys(state.days).length < 7) return '';
+    const s = autoStatus();
+    if ((s.on && !s.problem) || Object.keys(state.days).length < 7) return '';
     const age = state.lastBackup ? (Date.now() - Date.parse(state.lastBackup)) / 864e5 : Infinity;
     if (age < BACKUP_REMINDER_DAYS) return '';
     return `<p class="reminder">${
@@ -378,6 +412,7 @@
     const d = state.days[day] ?? {};
     return `
       <header><h1>${esc(say(day, { weekday: 'long', day: 'numeric', month: 'long' }))}</h1></header>
+      <div id="notice" role="status">${autoNotice()}</div>
       <nav class="tray week" id="week" aria-label="Last seven days">${weekStrip()}</nav>
       <div id="day" data-day="${day}">
         <section aria-labelledby="h-feel">
@@ -506,13 +541,30 @@
 
   /* ---------- Backup ---------- */
 
+  function autoSection() {
+    if (!auto?.supported) {
+      return '<p>Automatic backup works in Chrome or Edge on a computer. Here, download a backup by hand instead.</p>';
+    }
+    const s = auto.status();
+    if (!s.on) {
+      return `<p>Pick a folder once, and every change is saved there, scrambled with your passphrase. Pick one that Google Drive syncs, and a copy goes to your Drive too.</p>
+        <button type="button" class="btn primary" data-act="auto-pick">Choose a folder</button>`;
+    }
+    const when = s.savedAt
+      ? `Last saved ${esc(new Date(s.savedAt).toLocaleString([], { weekday: 'long', day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' }))}.`
+      : 'Nothing saved yet. It starts with your next change.';
+    return `${autoNotice()}<p><strong>${s.problem ? 'Paused' : 'On'}</strong>, saving to the folder “${esc(s.folder)}”. ${when}</p>
+      <button type="button" class="link" data-act="auto-off">Turn off</button>`;
+  }
+
   function backupView() {
     return `
       <header><h1>Backup</h1></header>
-      <p>Everything you log is stored only in this browser, on this device. If you clear the browser’s data or lose the device, a backup is the only way to get it back.</p>
-      <div class="stack">
-        <button type="button" class="btn primary" data-act="download">Download backup</button>
-        <p class="hint">${
+      <p>Everything you log is stored only in this browser, on this device. If the browser’s data is cleared or the device is lost, a backup is the only way to get it back.</p>
+      <section aria-labelledby="h-auto"><h2 id="h-auto">Automatic</h2><div id="auto" class="auto">${autoSection()}</div></section>
+      <section class="stack" aria-labelledby="h-hand"><h2 id="h-hand">By hand</h2>
+        <button type="button" class="btn" data-act="download">Download backup</button>
+        <p class="hint">Not scrambled, so anyone who opens the file can read it. ${
           state.lastBackup
             ? `Last backup: ${esc(
                 new Date(state.lastBackup).toLocaleDateString([], { day: 'numeric', month: 'long', year: 'numeric' })
@@ -520,10 +572,10 @@
             : 'No backup yet.'
         }</p>
         <label class="btn file">Restore a backup<input type="file" id="restore" accept="application/json,.json"/></label>
-        <p class="hint">Use this to move your days to another device.</p>
+        <p class="hint">Works with both kinds of backup file, on any device.</p>
         <button type="button" class="btn" data-act="csv">Download spreadsheet</button>
         <p class="hint">Opens in Excel or Google Sheets, or to show a doctor.</p>
-      </div>`;
+      </section>`;
   }
 
   const views = { today: todayView, history: historyView, backup: backupView };
@@ -607,14 +659,130 @@
   let pending = null;
   const sheet = $('#sheet');
 
-  async function restore(file) {
-    let result = null;
+  /* ---------- Automatic backup ---------- */
+
+  function showAuto() {
+    if ($('#notice')) $('#notice').innerHTML = autoNotice();
+    if ($('#auto')) $('#auto').innerHTML = autoSection();
+  }
+
+  // Adds days and answers this browser doesn't have. Anything already here wins.
+  function fillIn(backup) {
+    const before = Object.keys(state.days).length;
+    for (const [day, d] of Object.entries(backup.days)) state.days[day] = cleanDay({ ...d, ...state.days[day] });
+    state.foods = foodList([...state.foods, ...backup.foods]);
+    save();
+    render();
+    return Object.keys(state.days).length - before;
+  }
+
+  // 20 random characters without lookalikes such as 0 and o: too many to guess.
+  function makePassphrase() {
+    const letters = 'abcdefghjkmnpqrstuvwxyz23456789';
+    const out = [];
+    while (out.length < 20) {
+      const [n] = crypto.getRandomValues(new Uint8Array(1));
+      if (n < 248) out.push(letters[n % 31]); // 248 = 8 x 31, so every letter is equally likely
+    }
+    return out.join('').match(/.{5}/g).join('-');
+  }
+
+  let onPassphrase = null;
+
+  function askPassphrase({ title, text, isNew = false, submit, then }) {
+    onPassphrase = then;
+    sheet.innerHTML = `<form class="sheet-body" id="passphrase-form" novalidate>
+      <h2 id="sheet-title">${esc(title)}</h2>
+      ${text}
+      <label class="field"><span>Passphrase</span><input type="text" name="passphrase" autofocus maxlength="200"
+        autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"/></label>
+      ${
+        isNew
+          ? `<button type="button" class="btn" data-act="make-passphrase">Make one for me</button>
+        <label class="check"><input type="checkbox" name="kept"/><span>I’ve saved it somewhere other than this computer</span></label>`
+          : ''
+      }
+      <p class="error" role="alert"></p>
+      <button type="submit" class="btn primary">${esc(submit)}</button>
+      <button type="button" class="btn" data-act="close">Cancel</button></form>`;
+    if (!sheet.open) sheet.showModal();
+    $('input', sheet).focus();
+  }
+
+  async function pickFolder() {
+    let picked;
     try {
-      result = readState(JSON.parse(await file.text()));
+      picked = await auto.pick();
+    } catch (err) {
+      if (err.name !== 'AbortError') toast("That folder can't be used. Pick a different one, such as a folder inside Documents.");
+      return;
+    }
+    const name = esc(picked.dir.name);
+    const isNew = !picked.previous;
+    askPassphrase({
+      title: isNew ? 'Set a passphrase' : 'This folder has a backup',
+      text: isNew
+        ? '<p>Your history is scrambled with this before it’s saved. If you forget it, <strong>nobody can open the backup</strong>, so keep a copy on your phone, on paper or in a password manager.</p>'
+        : `<p>Enter the passphrase for the backup in “${name}” to carry on with it. Any days missing here will be filled in.</p>`,
+      isNew,
+      submit: 'Turn on',
+      async then(passphrase, form) {
+        if (isNew && passphrase.length < 12) return 'Use at least 12 characters. Four random words work well.';
+        if (isNew && !form.kept.checked) return 'Save the passphrase somewhere else first, then tick the box.';
+        let found;
+        try {
+          found = await auto.turnOn(picked, passphrase);
+        } catch {
+          return isNew
+            ? "Automatic backup couldn't be turned on in this browser."
+            : 'That passphrase doesn’t open the backup in this folder. Check it, or choose an empty folder.';
+        }
+        const added = found ? fillIn(readState(found)?.state ?? emptyState()) : 0;
+        await backUp({ force: true });
+        showAuto();
+        if (!autoStatus().problem) toast(added ? `Automatic backup is on. ${plural(added, 'day')} filled in.` : 'Automatic backup is on');
+        return null;
+      },
+    });
+  }
+
+  async function restore(file) {
+    let raw = null;
+    try {
+      raw = JSON.parse(await file.text());
     } catch {
       /* not JSON */
     }
+    if (auto?.canDecrypt && auto.isEncrypted(raw)) {
+      askPassphrase({
+        title: 'Open this backup',
+        text: '<p>This file is scrambled. Enter the passphrase you set for automatic backup.</p>',
+        submit: 'Open',
+        async then(passphrase) {
+          let data;
+          try {
+            ({ data } = await auto.unlock(raw, passphrase));
+          } catch {
+            return 'That passphrase doesn’t open this file.';
+          }
+          confirmRestore(readState(data));
+          return 'stay';
+        },
+      });
+      return;
+    }
+    let result = null;
+    try {
+      result = readState(raw);
+    } catch {
+      /* damaged */
+    }
+    confirmRestore(result);
+  }
+
+  function confirmRestore(result) {
     if (!result) {
+      if (sheet.open) sheet.close();
       toast("That file isn't a backup from this tracker. Pick a food-tracker-backup file.");
       return;
     }
@@ -625,7 +793,8 @@
       ${result.skipped ? `<p>${plural(result.skipped, 'day')} in the file couldn’t be read and will be left out.</p>` : ''}
       <button type="button" class="btn primary" data-act="confirm-restore">Replace and restore</button>
       <button type="button" class="btn" data-act="close">Cancel</button></div>`;
-    sheet.showModal();
+    if (!sheet.open) sheet.showModal();
+    $('h2', sheet).focus();
   }
 
   /* ---------- Events ---------- */
@@ -659,6 +828,33 @@
       render();
       sheet.close();
       if (savedOk) toast('Backup restored');
+      backUp({ force: true }); // replaced on purpose, so a smaller history is fine
+    },
+    'auto-pick': pickFolder,
+    async 'auto-allow'() {
+      if ((await auto.allow().catch(() => null)) === 'granted') backUp();
+      else toast('Chrome didn’t allow it, so automatic backup is still paused.');
+    },
+    'auto-retry': () => backUp(),
+    'auto-force': () => backUp({ force: true }),
+    async 'auto-fill'() {
+      try {
+        const result = readState(await auto.readNewest());
+        const added = fillIn(result.state);
+        await backUp({ force: true });
+        toast(`${plural(added, 'day')} filled in from your backup`);
+      } catch {
+        toast("The backup couldn't be read. Try again, or use Restore a backup with an older file.");
+      }
+    },
+    async 'auto-off'() {
+      await auto.turnOff();
+      toast('Automatic backup is off. The files already saved are still in the folder.');
+    },
+    'make-passphrase'() {
+      const input = $('input[name="passphrase"]', sheet);
+      input.value = makePassphrase();
+      input.select();
     },
   };
 
@@ -721,6 +917,19 @@
     }, 250);
   });
 
+  sheet.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const form = ev.target;
+    const button = $('button[type="submit"]', form);
+    if (button.disabled) return;
+    button.disabled = true; // making the key takes a moment on purpose
+    $('.error', form).textContent = '';
+    const result = await onPassphrase(form.passphrase.value.trim(), form);
+    button.disabled = false;
+    if (result === null) sheet.close();
+    else if (result !== 'stay') $('.error', form).textContent = result;
+  });
+
   // Another tab saved something: pick it up so this one can't overwrite it.
   addEventListener('storage', (ev) => {
     if (ev.key !== STORAGE_KEY) return;
@@ -730,11 +939,15 @@
 
   // Leaving: keep anything half-typed. Coming back on a new day: show the new day.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) addTyped();
-    else if (today() !== shownToday) render();
+    if (document.hidden) {
+      addTyped();
+      backUp();
+    } else if (today() !== shownToday) render();
   });
 
   render();
+  // Also catches up on anything logged just before the page was last closed.
+  auto?.start(showAuto).then(() => backUp());
 
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});

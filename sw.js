@@ -6,6 +6,7 @@ const CACHE = 'food-tracker-simple';
 const FILES = [
   './', // not index.html: many hosts redirect it here, and a saved redirect fails offline
   'style.css',
+  'backup.js',
   'app.js',
   'manifest.webmanifest',
   'icons/icon.svg',
